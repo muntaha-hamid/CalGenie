@@ -36,6 +36,7 @@ import sys
 from pathlib import Path
 
 import torch
+import numpy as np
 
 FILE = Path(__file__).resolve()
 ROOT = FILE.parents[0]  # YOLOv5 root directory
@@ -215,17 +216,24 @@ def run(
         csv_path = save_dir / "predictions.csv"
 
         # Create or append to the CSV file
-        def write_to_csv(image_name, prediction, confidence):
+        def write_to_csv(image_name, prediction, confidence, size_cm=None):
             """Writes prediction data for an image to a CSV file, appending if the file exists."""
-            data = {"Image Name": image_name, "Prediction": prediction, "Confidence": confidence}
+            data = {
+                "Image Name": image_name,
+                "Prediction": prediction,
+                "Confidence": confidence,
+            }
+            if size_cm is not None:
+                data["Size (cm)"] = f"{size_cm:.2f}"
+        
             file_exists = os.path.isfile(csv_path)
             with open(csv_path, mode="a", newline="") as f:
-                writer = csv.DictWriter(f, fieldnames=data.keys())
-                if not file_exists:
-                    writer.writeheader()
-                writer.writerow(data)
+              writer = csv.DictWriter(f, fieldnames=data.keys())
+              if not file_exists:
+                 writer.writeheader()
+              writer.writerow(data)
 
-        # Process predictions
+# Process predictions
         for i, det in enumerate(pred):  # per image
             seen += 1
             if webcam:  # batch_size >= 1
@@ -234,52 +242,57 @@ def run(
             else:
                 p, im0, frame = path, im0s.copy(), getattr(dataset, "frame", 0)
 
-            p = Path(p)  # to Path
-            save_path = str(save_dir / p.name)  # im.jpg
-            txt_path = str(save_dir / "labels" / p.stem) + ("" if dataset.mode == "image" else f"_{frame}")  # im.txt
-            s += "{:g}x{:g} ".format(*im.shape[2:])  # print string
-            gn = torch.tensor(im0.shape)[[1, 0, 1, 0]]  # normalization gain whwh
-            imc = im0.copy() if save_crop else im0  # for save_crop
-            annotator = Annotator(im0, line_width=line_thickness, example=str(names))
+            p = Path(p)
+            save_path = str(save_dir / p.name)
+            txt_path = str(save_dir / "labels" / p.stem) + ("" if dataset.mode == "image" else f"_{frame}")
+            s += "{:g}x{:g} ".format(*im.shape[2:])
+            gn = torch.tensor(im0.shape)[[1, 0, 1, 0]]
+            imc = im0.copy() if save_crop else im0
+
+            # ========== REFERENCE OBJECT LOGIC ==========
+            REFERENCE_OBJECT_NAME = "bowl"   # Changed to bowl for your test
+            REFERENCE_OBJECT_WIDTH_CM = 15.0  # Standard Udon bowl size
+            pixel_to_cm_ratio = None
+
+            # 1. Rescale boxes first so we have accurate pixel counts
             if len(det):
-                # Rescale boxes from img_size to im0 size
                 det[:, :4] = scale_boxes(im.shape[2:], det[:, :4], im0.shape).round()
 
-                # Print results
-                for c in det[:, 5].unique():
-                    n = (det[:, 5] == c).sum()  # detections per class
-                    s += f"{n} {names[int(c)]}{'s' * (n > 1)}, "  # add to string
+                # 2. Find the scale
+                for *xyxy, conf, cls in det:
+                    if names[int(cls)].lower() == REFERENCE_OBJECT_NAME.lower():
+                        ref_pixel_width = float(xyxy[2] - xyxy[0])
+                        pixel_to_cm_ratio = REFERENCE_OBJECT_WIDTH_CM / ref_pixel_width
+                        break
 
-                # Write results
+            # 3. Annotate and Log
+            annotator = Annotator(im0, line_width=line_thickness, example=str(names))
+            
+            if len(det):
                 for *xyxy, conf, cls in reversed(det):
-                    c = int(cls)  # integer class
-                    label = names[c] if hide_conf else f"{names[c]}"
-                    confidence = float(conf)
-                    confidence_str = f"{confidence:.2f}"
+                    c = int(cls)
+                    label_name = names[c]
+                    width_pixels = float(xyxy[2] - xyxy[0])
+                    
+                    # Calculate real size
+                    width_cm = (width_pixels * pixel_to_cm_ratio) if pixel_to_cm_ratio else None
+                    
+                    # Create label text
+                    if width_cm:
+                        display_label = f"{label_name} {conf:.2f} {width_cm:.1f}cm"
+                    else:
+                        display_label = f"{label_name} {conf:.2f}"
 
+                    # Write to CSV
                     if save_csv:
-                        write_to_csv(p.name, label, confidence_str)
+                        write_to_csv(p.name, label_name, f"{conf:.2f}", size_cm=width_cm)
 
-                    if save_txt:  # Write to file
-                        if save_format == 0:
-                            coords = (
-                                (xyxy2xywh(torch.tensor(xyxy).view(1, 4)) / gn).view(-1).tolist()
-                            )  # normalized xywh
-                        else:
-                            coords = (torch.tensor(xyxy).view(1, 4) / gn).view(-1).tolist()  # xyxy
-                        line = (cls, *coords, conf) if save_conf else (cls, *coords)  # label format
-                        with open(f"{txt_path}.txt", "a") as f:
-                            f.write(("%g " * len(line)).rstrip() % line + "\n")
-
-                    if save_img or save_crop or view_img:  # Add bbox to image
-                        c = int(cls)  # integer class
-                        label = None if hide_labels else (names[c] if hide_conf else f"{names[c]} {conf:.2f}")
-                        annotator.box_label(xyxy, label, color=colors(c, True))
-                    if save_crop:
-                        save_one_box(xyxy, imc, file=save_dir / "crops" / names[c] / f"{p.stem}.jpg", BGR=True)
-
-            # Stream results
+                    # Add bbox to image
+                    if save_img or view_img:
+                        annotator.box_label(xyxy, display_label, color=colors(c, True))
+            
             im0 = annotator.result()
+            # =============================================
             if view_img:
                 if platform.system() == "Linux" and p not in windows:
                     windows.append(p)
