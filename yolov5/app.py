@@ -21,7 +21,7 @@ def load_class_names(yaml_path):
 class_names = load_class_names("data.yaml")
 
 try:
-    model = YOLO("best (2).pt") 
+    model = YOLO("best.pt") 
     print("✅ YOLOv11m Model loaded successfully!")
 except Exception as e:
     print(f"❌ Error loading YOLOv11m: {e}")
