@@ -44,8 +44,8 @@ print(f"[depth_service] MiDaS model '{MODEL_TYPE}' loaded on {device}")
 
 # ── Helper ──────────────────────────────────────────────────────────────────────
 
-def run_midas(img_np: np.ndarray) -> np.ndarray:
-    """Run MiDaS on a numpy HWC RGB image; return normalised depth map (0–1)."""
+def run_midas_both(img_np: np.ndarray) -> tuple:
+    """Run MiDaS on a numpy HWC RGB image; return (normalised depth, raw disparity)."""
     input_batch = transform(img_np).to(device)
 
     with torch.no_grad():
@@ -57,13 +57,21 @@ def run_midas(img_np: np.ndarray) -> np.ndarray:
             align_corners=False,
         ).squeeze()
 
-    depth = prediction.cpu().numpy()
-    depth_min, depth_max = depth.min(), depth.max()
+    raw_depth = prediction.cpu().numpy()
+    depth_min, depth_max = raw_depth.min(), raw_depth.max()
 
     if depth_max - depth_min < 1e-6:
-        return np.zeros_like(depth)
+        norm_depth = np.zeros_like(raw_depth)
+    else:
+        norm_depth = (raw_depth - depth_min) / (depth_max - depth_min)
 
-    return (depth - depth_min) / (depth_max - depth_min)
+    return norm_depth, raw_depth
+
+
+def run_midas(img_np: np.ndarray) -> np.ndarray:
+    """Run MiDaS on a numpy HWC RGB image; return normalised depth map (0–1)."""
+    norm_depth, _ = run_midas_both(img_np)
+    return norm_depth
 
 
 def read_image(contents: bytes) -> np.ndarray:
@@ -100,29 +108,35 @@ async def depth_in_bbox(
     h:   int = Query(100),
 ):
     """
-    Returns depth statistics (mean, std, min, max) within a bounding box region.
+    Returns depth statistics (mean, std, min, max, mean_raw, min_raw, max_raw, std_raw)
+    within a bounding box region.
     This is the main endpoint called per YOLO detection.
     """
     img_np = read_image(await file.read())
-    depth  = run_midas(img_np)
+    depth_norm, depth_raw = run_midas_both(img_np)
 
     # Clamp bbox to image bounds
-    img_h, img_w = depth.shape
+    img_h, img_w = depth_norm.shape
     x1 = max(0, x)
     y1 = max(0, y)
     x2 = min(img_w, x + w)
     y2 = min(img_h, y + h)
 
-    region = depth[y1:y2, x1:x2]
+    region_norm = depth_norm[y1:y2, x1:x2]
+    region_raw  = depth_raw[y1:y2, x1:x2]
 
-    if region.size == 0:
+    if region_norm.size == 0:
         return JSONResponse({"error": "Bounding box is outside image bounds."}, status_code=400)
 
     return JSONResponse({
-        "mean_depth": float(region.mean()),
-        "std_depth":  float(region.std()),
-        "min_depth":  float(region.min()),
-        "max_depth":  float(region.max()),
+        "mean_depth": float(region_norm.mean()),
+        "std_depth":  float(region_norm.std()),
+        "min_depth":  float(region_norm.min()),
+        "max_depth":  float(region_norm.max()),
+        "mean_raw":   float(region_raw.mean()),
+        "std_raw":    float(region_raw.std()),
+        "min_raw":    float(region_raw.min()),
+        "max_raw":    float(region_raw.max()),
     })
 
 
